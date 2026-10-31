@@ -911,13 +911,6 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * 新建一个会话，并把唤醒消息作为它的第一条消息投进去。
-   *
-   * 走 `sessionController.create()`：不传 sessionId 就是 mint 一个全新会话。
-   * 返回的 agent 还活着但没有 turn 在跑，`followup` 会立刻起第一轮；这一轮
-   * 跑完会话就闲置，不会像常驻会话那样把上下文越堆越大。
-   */
-  /**
    * fresh 会话的工作目录：优先用唤醒内容里标注的任务目录。
    *
    * 巡检类任务常在输出里点名「哪个任务失败了」，而那个任务往往在另一个项目里：
@@ -937,6 +930,27 @@ export function apply(ctx, config = {}) {
     return job.cwd
   }
 
+  /**
+   * fresh 会话的标题：调度器显式给，因为内核不会自动给。
+   *
+   * 定时唤醒投递的消息带 `source.kind='schedule'`，内核的标题服务只认「人类
+   * user/message」，回退和模型 provider 都不会触发，会话列表里就一直显示
+   * 「未命名」。这里用 `wakeOnChange.title`（缺省任务名）显式 rename 一次，
+   * 末尾带上本次跟进对象，免得几次唤醒的会话同名分不清。
+   */
+  const freshTitleOf = (job, prompt, title) => {
+    const base = String(title ?? job?.name ?? job?.id ?? '定时任务').trim() || '定时任务'
+    const subject = /^(?:FAIL|MISSED)\s+(\S+)/m.exec(String(prompt ?? ''))
+    return subject ? `${base} · ${subject[1]}` : base
+  }
+
+  /**
+   * 新建一个会话，并把唤醒消息作为它的第一条消息投进去。
+   *
+   * 走 `sessionController.create()`：不传 sessionId 就是 mint 一个全新会话。
+   * 返回的 agent 还活着但没有 turn 在跑，`followup` 会立刻起第一轮；这一轮
+   * 跑完会话就闲置，不会像常驻会话那样把上下文越堆越大。
+   */
   const wakeFreshSession = async (job, prompt, title) => {
     const sessions = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
     if (!sessions || typeof sessions.create !== 'function') {
@@ -953,6 +967,19 @@ export function apply(ctx, config = {}) {
       throw new Error(`新建会话 ${sessionId} 后解析不到 agent：${resolved?.error?.message ?? 'unknown'}`)
     }
     if (cwd !== job.cwd) log(`fresh 会话 ${sessionId} 用任务目录 ${cwd} 作工作目录（任务 ${job.id}）`)
+    const titles = typeof ctx.get === 'function' ? ctx.get('sessionTitle') : undefined
+    if (titles && typeof titles.rename === 'function') {
+      const session = resolved.agent.session ?? (typeof ctx.get === 'function' ? ctx.get('sessions')?.get?.(sessionId) : undefined)
+      if (session) {
+        try {
+          titles.rename(session, freshTitleOf(job, prompt, title))
+        } catch (error) {
+          log(`给 fresh 会话 ${sessionId} 设标题失败（任务 ${job.id}）：${messageOf(error)}`)
+        }
+      } else {
+        log(`无法给 fresh 会话 ${sessionId} 设标题：拿不到 session 对象（任务 ${job.id}）`)
+      }
+    }
     resolved.agent.followup({
       id: randomUUID(),
       role: 'user',

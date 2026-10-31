@@ -674,3 +674,59 @@ test('wakeMode=fresh：输出里带 cwd= 时用任务目录建会话，而不是
   assert.equal(created.length, 1, '首轮（notifyOnFirstRun）应建一个会话')
   assert.equal(created[0].cwd, taskDir, 'fresh 会话应落在任务自己的目录')
 })
+
+test('wakeMode=fresh：用 wakeOnChange.title 给新会话设标题（schedule 消息不会自动触发标题）', async () => {
+  const dir = await fs.mkdtemp('/tmp/noagent-fresh-title-')
+  const jobsFile = `${dir}/jobs.json`
+  await fs.writeFile(jobsFile, JSON.stringify({
+    jobs: [{
+      id: 'probe',
+      name: '探针',
+      everySeconds: 30,
+      command: 'echo',
+      wakeOnChange: {
+        wakeMode: 'fresh',
+        title: '定时任务异常跟进',
+        prompt: '{{output}}',
+        notifyOnFirstRun: true,
+      },
+    }],
+  }))
+
+  const RealDate = Date
+  let offset = 0
+  globalThis.Date = class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [RealDate.now() + offset])) }
+    static now() { return RealDate.now() + offset }
+  }
+
+  const { ctx, ticks } = makeCtx(['SCAN\nFAIL jd-tasks-morning d0 | 京东任务 | exit=1'])
+  const renamed = []
+  const session = { id: 'session-1' }
+  const inner = (name) => {
+    if (name === 'sessionController') {
+      return {
+        create: async () => ({ sessionId: 'session-1' }),
+        resolveAgent: async () => ({ agent: { session, followup: () => {} } }),
+      }
+    }
+    if (name === 'sessionTitle') {
+      return { rename: (target, text) => { renamed.push({ target, text }); return { title: text } } }
+    }
+    return undefined
+  }
+  const baseGet = ctx.get
+  ctx.get = (name) => inner(name) ?? baseGet(name)
+
+  try {
+    apply(ctx, { jobsFile, stateDir: dir, tickSeconds: 1, jobsReloadMs: 0 })
+    await ticks[0]()
+    await new Promise((r) => setTimeout(r, 150))
+  } finally {
+    globalThis.Date = RealDate
+  }
+
+  assert.equal(renamed.length, 1, 'fresh 会话应显式设一次标题')
+  assert.equal(renamed[0].target, session, '标题要挂在新建的那个会话上')
+  assert.equal(renamed[0].text, '定时任务异常跟进 · jd-tasks-morning', '标题 = 配置标题 + 本次跟进对象')
+})
