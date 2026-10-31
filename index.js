@@ -917,12 +917,33 @@ export function apply(ctx, config = {}) {
    * 返回的 agent 还活着但没有 turn 在跑，`followup` 会立刻起第一轮；这一轮
    * 跑完会话就闲置，不会像常驻会话那样把上下文越堆越大。
    */
+  /**
+   * fresh 会话的工作目录：优先用唤醒内容里标注的任务目录。
+   *
+   * 巡检类任务常在输出里点名「哪个任务失败了」，而那个任务往往在另一个项目里：
+   * 沿用调度器自己的 cwd（脚本目录）开会话，agent 去改项目文件时必然越界，只能挂
+   * sandbox 升级审批。输出里带 `cwd=<绝对路径>` 且目录真实存在时用它，否则退回
+   * 任务自己的 cwd。
+   */
+  const freshCwdOf = async (job, prompt) => {
+    const match = /(?:^|[\s|])cwd=(\/[^\s|]+)/.exec(String(prompt ?? ''))
+    if (!match) return job.cwd
+    try {
+      const stat = await fs.stat(match[1])
+      if (stat.isDirectory()) return match[1]
+    } catch {
+      /* 路径不存在：退回任务 cwd */
+    }
+    return job.cwd
+  }
+
   const wakeFreshSession = async (job, prompt, title) => {
     const sessions = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
     if (!sessions || typeof sessions.create !== 'function') {
       throw new Error('sessionController 服务不可用，无法新建会话')
     }
-    const created = await sessions.create({ cwd: job.cwd })
+    const cwd = await freshCwdOf(job, prompt)
+    const created = await sessions.create({ cwd })
     const sessionId = created?.sessionId
     if (typeof sessionId !== 'string' || !sessionId) {
       throw new Error('sessionController.create() 没有返回 sessionId')
@@ -931,6 +952,7 @@ export function apply(ctx, config = {}) {
     if (!resolved || 'error' in resolved || !resolved.agent) {
       throw new Error(`新建会话 ${sessionId} 后解析不到 agent：${resolved?.error?.message ?? 'unknown'}`)
     }
+    if (cwd !== job.cwd) log(`fresh 会话 ${sessionId} 用任务目录 ${cwd} 作工作目录（任务 ${job.id}）`)
     resolved.agent.followup({
       id: randomUUID(),
       role: 'user',

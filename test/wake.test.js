@@ -625,3 +625,52 @@ test('归档护栏：session-activity provider 拦住依赖本任务的会话归
   const passed = await provider({ sessionId: 'session-other' }, () => Promise.resolve([{ kind: 'schedule' }]))
   assert.deepEqual(passed, [{ kind: 'schedule' }])
 })
+
+test('wakeMode=fresh：输出里带 cwd= 时用任务目录建会话，而不是调度器 cwd', async () => {
+  const dir = await fs.mkdtemp('/tmp/noagent-fresh-cwd-')
+  const taskDir = await fs.mkdtemp('/tmp/noagent-task-dir-')
+  const jobsFile = `${dir}/jobs.json`
+  await fs.writeFile(jobsFile, JSON.stringify({
+    jobs: [{
+      id: 'probe',
+      name: '探针',
+      everySeconds: 30,
+      command: 'echo',
+      cwd: '/tmp',
+      wakeOnChange: { wakeMode: 'fresh', prompt: '{{output}}', notifyOnFirstRun: true },
+    }],
+  }))
+
+  const RealDate = Date
+  let offset = 0
+  globalThis.Date = class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [RealDate.now() + offset])) }
+    static now() { return RealDate.now() + offset }
+  }
+
+  const { ctx, ticks } = makeCtx([`SCAN\nFAIL x d0 | 某任务 | exit=1 | cwd=${taskDir}`])
+  const created = []
+  const inner = (name) => (name === 'sessionController'
+    ? {
+        create: async (req) => {
+          const sessionId = `session-fresh-${created.length + 1}`
+          created.push({ sessionId, cwd: req?.cwd })
+          return { sessionId }
+        },
+        resolveAgent: async (sessionId) => ({ agent: { followup: () => {} } }),
+      }
+    : undefined)
+  const baseGet = ctx.get
+  ctx.get = (name) => inner(name) ?? baseGet(name)
+
+  try {
+    apply(ctx, { jobsFile, stateDir: dir, tickSeconds: 1, jobsReloadMs: 0 })
+    await ticks[0]()
+    await new Promise((r) => setTimeout(r, 150))
+  } finally {
+    globalThis.Date = RealDate
+  }
+
+  assert.equal(created.length, 1, '首轮（notifyOnFirstRun）应建一个会话')
+  assert.equal(created[0].cwd, taskDir, 'fresh 会话应落在任务自己的目录')
+})
